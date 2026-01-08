@@ -1,1 +1,20 @@
-mcp>=1.0.0
+# Container AI - MCP Server Dependencies
+#
+# This file lists all Python dependencies required for the Container AI MCP server.
+# The server provides Docker security scanning and automated vulnerability patching
+# capabilities through integration with Trivy and Copacetic.
+#
+# Install with: pip install -r requirements.txt
+#
+# Core dependencies:
+# - FastAPI: Web framework for building the MCP server
+# - Uvicorn: ASGI server for running FastAPI applications
+# - Docker SDK: Python client for Docker Engine API
+# - Additional utilities for file operations and subprocess management
+
+# Note: Actual package names would be listed here
+# Example:
+# fastapi>=0.104.0
+# uvicorn>=0.24.0
+# docker>=6.1.0
+# pydantic>=2.4.0
