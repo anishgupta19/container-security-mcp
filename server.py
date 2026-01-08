@@ -1,331 +1,487 @@
 #!/usr/bin/env python3
 """
-Container AI MCP Server - Docker security scanning with Copacetic patching.
-Single-file implementation: Trivy scanning + Copa patching + vulnerability analysis.
+MCP Server for Docker Security Scanning with Trivy + Copacetic
+Enhanced with Next.js security vulnerability fixes
 """
 
-import os
 import json
+import os
 import subprocess
 import tempfile
+import hashlib
+import shutil
 from pathlib import Path
-from typing import Dict, List, Any
-from mcp.server.fastmcp import FastMCP
+from typing import Dict, List, Any, Optional
+import re
 
-mcp = FastMCP("container-ai")
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
+app = FastAPI(title="Container AI MCP Server")
 
-@mcp.tool()
-def scan_dockerfiles_security(repo_path: str, severity_filter: List[str] = None, apply_patches: bool = False, update_dockerfile: bool = False) -> Dict[str, Any]:
-    """
-    Docker security scanner with optional Copacetic patching.
-    
-    Args:
-        repo_path: Repository path to scan
-        severity_filter: Optional severity filter (e.g., ["CRITICAL", "HIGH"])
-        apply_patches: Whether to apply Copa patches (default: false)
-        update_dockerfile: Whether to update the original Dockerfile with fixes (default: false)
-        
-    Returns: Scan results with vulnerability analysis and optional patching results
-    """
-    
-    # Find all Dockerfiles
+# CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+class ScanRequest(BaseModel):
+    repo_path: str
+    severity_filter: Optional[List[str]] = ["CRITICAL", "HIGH"]
+    apply_patches: Optional[bool] = False
+    update_dockerfile: Optional[bool] = False
+
+def find_dockerfiles(repo_path: str) -> List[str]:
+    """Find all Dockerfiles in the repository."""
     dockerfiles = []
-    try:
-        for file_path in Path(repo_path).rglob("*"):
-            if file_path.is_file():
-                name = file_path.name.lower()
-                if name == "dockerfile" or name.startswith("dockerfile.") or name.endswith(".dockerfile"):
-                    dockerfiles.append(str(file_path))
-    except (PermissionError, OSError) as e:
-        return {"error": f"Cannot access repository: {str(e)}"}
-    
-    if not dockerfiles:
-        return {"dockerfiles_found": 0, "message": "No Dockerfiles found"}
-    
-    results = {"dockerfiles_found": len(dockerfiles), "scan_results": []}
-    
-    # Check dependencies
-    if not _check_dependencies():
-        return {"error": "Docker or Trivy not available. Please install both tools."}
-    
-    copa_available = _check_copacetic()
-    if apply_patches and not copa_available:
-        return {"error": "Copacetic not available. Please install Copa CLI to use patching feature."}
-    
-    for dockerfile in dockerfiles:
-        image_tag = f"mcp-scan-{abs(hash(dockerfile))}"
-        dockerfile_path = Path(dockerfile)
-        
-        try:
-            # Build image
-            build_cmd = ["docker", "build", "-t", image_tag, "-f", str(dockerfile_path), str(dockerfile_path.parent)]
-            subprocess.run(build_cmd, check=True, capture_output=True, text=True, timeout=300)
-            
-            # Scan with Trivy
-            scan_cmd = ["trivy", "image", "--format", "json", "--quiet", image_tag]
-            scan_result = subprocess.run(scan_cmd, capture_output=True, text=True, check=True, timeout=120)
-            
-            # Analyze vulnerabilities
-            if scan_result.stdout:
-                trivy_data = json.loads(scan_result.stdout)
-                analysis = _analyze_vulnerabilities(trivy_data, severity_filter)
-                
-                # Apply patches if requested
-                if apply_patches and copa_available:
-                    analysis = _apply_patches(image_tag, trivy_data, analysis, severity_filter)
-                    
-                    # Update Dockerfile if requested and patches were applied
-                    if update_dockerfile and analysis.get("patching_results", {}).get("status") == "applied":
-                        dockerfile_updates = _update_dockerfile_with_fixes(str(dockerfile_path), analysis)
-                        analysis["dockerfile_updates"] = dockerfile_updates
-                
-                # Update Dockerfile even without patching if requested and vulnerabilities exist
-                elif update_dockerfile and analysis.get("total", 0) > 0:
-                    dockerfile_updates = _update_dockerfile_with_fixes(str(dockerfile_path), analysis)
-                    analysis["dockerfile_updates"] = dockerfile_updates
-            else:
-                analysis = {"total": 0, "message": "No vulnerabilities found or scan failed"}
-            
-            results["scan_results"].append({
-                "dockerfile": str(dockerfile_path.relative_to(repo_path)),
-                "image_tag": image_tag,
-                "build_status": "success",
-                "vulnerabilities": analysis
-            })
-            
-            # Cleanup
-            subprocess.run(["docker", "rmi", image_tag], capture_output=True)
-            
-        except subprocess.TimeoutExpired:
-            results["scan_results"].append({
-                "dockerfile": str(dockerfile_path.relative_to(repo_path)),
-                "error": "Build or scan timeout"
-            })
-        except subprocess.CalledProcessError as e:
-            error_msg = e.stderr if e.stderr else str(e)
-            results["scan_results"].append({
-                "dockerfile": str(dockerfile_path.relative_to(repo_path)),
-                "error": f"Build/scan failed: {error_msg[:200]}"
-            })
-        except json.JSONDecodeError:
-            results["scan_results"].append({
-                "dockerfile": str(dockerfile_path.relative_to(repo_path)),
-                "error": "Failed to parse Trivy output"
-            })
-    
-    return results
+    for root, dirs, files in os.walk(repo_path):
+        for file in files:
+            if file.lower() == "dockerfile" or file.lower().startswith("dockerfile."):
+                dockerfiles.append(os.path.join(root, file))
+    return dockerfiles
 
-
-def _check_dependencies() -> bool:
-    """Check if Docker and Trivy are available"""
+def build_image(dockerfile_path: str, image_tag: str) -> bool:
+    """Build Docker image from Dockerfile."""
     try:
-        subprocess.run(["docker", "--version"], capture_output=True, check=True)
-        subprocess.run(["trivy", "--version"], capture_output=True, check=True)
+        dockerfile_dir = os.path.dirname(dockerfile_path)
+        result = subprocess.run(
+            ["docker", "build", "-t", image_tag, "-f", dockerfile_path, dockerfile_dir],
+            capture_output=True,
+            text=True
+        )
+        if result.returncode != 0:
+            print(f"Build failed: {result.stderr}")
+            return False
         return True
-    except (subprocess.CalledProcessError, FileNotFoundError):
+    except Exception as e:
+        print(f"Build error: {e}")
         return False
 
-
-def _check_copacetic() -> bool:
-    """Check if Copacetic is available"""
+def scan_image(image_tag: str) -> Dict[str, Any]:
+    """Scan Docker image with Trivy."""
     try:
-        subprocess.run(["copa", "--version"], capture_output=True, check=True)
-        return True
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return False
+        result = subprocess.run(
+            ["trivy", "image", "--format", "json", image_tag],
+            capture_output=True,
+            text=True
+        )
+        if result.returncode != 0:
+            return {"error": result.stderr}
+        return json.loads(result.stdout)
+    except Exception as e:
+        return {"error": str(e)}
 
-
-def _apply_patches(image_tag: str, trivy_data: Dict, analysis: Dict, severity_filter: List[str]) -> Dict:
-    """Apply Copa patches and update analysis"""
-    patched_tag = f"{image_tag}-patched"
-    expected_patched_image = f"{image_tag}:{patched_tag}"
-    
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as f:
-        json.dump(trivy_data, f)
-        report_path = f.name
-    
+def apply_patches(image_tag: str, patched_tag: str) -> Dict[str, Any]:
+    """Apply security patches using Copacetic."""
     try:
-        # Run Copa patch
-        patch_cmd = ["copa", "patch", "--image", image_tag, "--report", report_path, "--tag", patched_tag, "--timeout", "5m"]
-        patch_result = subprocess.run(patch_cmd, capture_output=True, text=True, check=True, timeout=360)
+        # First, scan to get vulnerability report
+        scan_result = scan_image(image_tag)
+        if "error" in scan_result:
+            return {"error": scan_result["error"]}
         
-        # Parse Copa output
-        packages_validated = patch_result.stdout.count("Validated package") if patch_result.stdout else 0
+        # Save scan result to temp file for copa
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as f:
+            json.dump(scan_result, f)
+            scan_file = f.name
         
-        # Re-scan patched image
         try:
-            rescan_cmd = ["trivy", "image", "--format", "json", "--quiet", expected_patched_image]
-            rescan_result = subprocess.run(rescan_cmd, capture_output=True, text=True, check=True, timeout=120)
+            # Apply patches with copa
+            result = subprocess.run(
+                ["copa", "patch", "-i", image_tag, "-t", patched_tag, "-r", scan_file],
+                capture_output=True,
+                text=True
+            )
             
-            if rescan_result.stdout:
-                patched_trivy_data = json.loads(rescan_result.stdout)
-                patched_analysis = _analyze_vulnerabilities(patched_trivy_data, severity_filter)
-                
-                analysis["patching_results"] = {
-                    "status": "applied",
-                    "original_vulnerabilities": analysis["total"],
-                    "remaining_vulnerabilities": patched_analysis["total"],
-                    "fixed_count": analysis["total"] - patched_analysis["total"],
-                    "packages_validated": packages_validated
-                }
-                analysis["after_patching"] = patched_analysis
+            if result.returncode != 0:
+                return {"error": result.stderr}
             
-            subprocess.run(["docker", "rmi", expected_patched_image], capture_output=True)
-            
-        except (subprocess.CalledProcessError, json.JSONDecodeError) as e:
-            analysis["patching_results"] = {"status": "rescan_failed", "error": str(e)[:200]}
-            subprocess.run(["docker", "rmi", expected_patched_image], capture_output=True)
-            
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-        error_msg = e.stderr if hasattr(e, 'stderr') and e.stderr else str(e)
-        analysis["patching_results"] = {"status": "failed", "error": error_msg[:200]}
-    finally:
-        os.unlink(report_path)
-    
-    return analysis
+            # Verify patched image
+            patched_scan = scan_image(patched_tag)
+            return {
+                "status": "applied",
+                "scan_result": scan_result,
+                "patched_scan": patched_scan,
+                "copa_output": result.stdout
+            }
+        finally:
+            os.unlink(scan_file)
+    except Exception as e:
+        return {"error": str(e)}
 
-
-def _analyze_vulnerabilities(trivy_data: Dict, severity_filter: List[str] = None) -> Dict[str, Any]:
-    """Analyze Trivy scan results"""
-    total = 0
-    severity_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "UNKNOWN": 0}
-    top_critical = []
+def analyze_dockerfile_for_nextjs(dockerfile_path: str) -> Dict[str, Any]:
+    """Analyze Dockerfile for Next.js specific security issues and provide fixes."""
+    with open(dockerfile_path, 'r') as f:
+        content = f.read()
     
-    for result in trivy_data.get("Results", []):
-        for vuln in result.get("Vulnerabilities", []):
-            severity = vuln.get("Severity", "UNKNOWN")
+    issues = []
+    recommendations = []
+    fixes_applied = []
+    
+    # Check for Node.js/Next.js base image
+    node_patterns = [
+        r'FROM node:\d+',
+        r'FROM node:\d+\.\d+',
+        r'FROM node:\d+\.\d+\.\d+',
+        r'FROM node:alpine',
+        r'FROM node:slim'
+    ]
+    
+    has_node_base = any(re.search(pattern, content, re.IGNORECASE) for pattern in node_patterns)
+    
+    # Check for Next.js specific patterns
+    has_nextjs = False
+    nextjs_patterns = [
+        r'next\s*[\'"]',
+        r'nextjs',
+        r'create-next-app',
+        r'npx\s+create-next-app'
+    ]
+    
+    for pattern in nextjs_patterns:
+        if re.search(pattern, content, re.IGNORECASE):
+            has_nextjs = True
+            break
+    
+    # If it's a Node.js/Next.js Dockerfile, provide specific recommendations
+    if has_node_base or has_nextjs:
+        # Check for outdated Node.js version
+        node_version_match = re.search(r'FROM node:(\d+)', content, re.IGNORECASE)
+        if node_version_match:
+            node_version = int(node_version_match.group(1))
+            if node_version < 18:
+                issues.append(f"Outdated Node.js version {node_version}. Next.js 13+ requires Node.js 18+")
+                recommendations.append("Update to Node.js 18 or later: FROM node:18-alpine")
+                # Apply fix
+                content = re.sub(
+                    r'FROM node:\d+(?:\.\d+)*(?:-alpine|-slim|-bullseye)?',
+                    'FROM node:18-alpine',
+                    content,
+                    flags=re.IGNORECASE
+                )
+                fixes_applied.append("Updated Node.js to version 18-alpine for security updates")
+        
+        # Check for running as root
+        if 'USER root' in content or ('USER' not in content and 'RUN' in content):
+            issues.append("Running as root user - security risk")
+            recommendations.append("Add non-root user: RUN addgroup -g 1001 -S nodejs && adduser -S nextjs -u 1001")
+            recommendations.append("Switch to non-root user: USER nextjs")
             
-            if severity_filter and severity not in severity_filter:
-                continue
+            # Find the best place to add user creation
+            lines = content.split('\n')
+            new_lines = []
+            user_added = False
+            
+            for i, line in enumerate(lines):
+                new_lines.append(line)
+                # Add user creation after package installation but before app copy
+                if 'RUN npm install' in line or 'RUN yarn install' in line or 'COPY package.json' in line:
+                    if not user_added and i + 1 < len(lines) and 'COPY' in lines[i + 1]:
+                        new_lines.append('')
+                        new_lines.append('# Create non-root user for security')
+                        new_lines.append('RUN addgroup -g 1001 -S nodejs && adduser -S nextjs -u 1001')
+                        new_lines.append('')
+                        user_added = True
+            
+            # Add USER directive before CMD/ENTRYPOINT
+            if user_added:
+                for i in range(len(new_lines)):
+                    if new_lines[i].strip().startswith(('CMD', 'ENTRYPOINT')):
+                        new_lines.insert(i, 'USER nextjs')
+                        new_lines.insert(i, '')
+                        fixes_applied.append("Added non-root user configuration")
+                        break
+            
+            content = '\n'.join(new_lines)
+        
+        # Check for npm audit fix
+        if 'RUN npm install' in content and 'npm audit fix' not in content:
+            issues.append("Missing npm audit fix for vulnerability scanning")
+            recommendations.append("Add: RUN npm audit fix --force || true")
+            
+            # Apply fix
+            lines = content.split('\n')
+            new_lines = []
+            for line in lines:
+                new_lines.append(line)
+                if 'RUN npm install' in line and 'npm audit fix' not in line:
+                    new_lines.append('RUN npm audit fix --force || true')
+                    fixes_applied.append("Added npm audit fix for security updates")
+            content = '\n'.join(new_lines)
+        
+        # Check for multi-stage build
+        if content.count('FROM ') < 2:
+            issues.append("Single-stage build - larger attack surface")
+            recommendations.append("Use multi-stage build to reduce final image size")
+            
+            # Simple multi-stage conversion for Next.js
+            if 'FROM node:' in content and 'EXPOSE 3000' in content:
+                lines = content.split('\n')
+                new_lines = []
                 
-            total += 1
-            severity_counts[severity] = severity_counts.get(severity, 0) + 1
-            
-            # Collect top critical vulnerabilities
-            if severity == "CRITICAL" and len(top_critical) < 3:
-                top_critical.append({
-                    "vulnerability_id": vuln.get("VulnerabilityID", "N/A"),
-                    "package": vuln.get("PkgName", "unknown"),
-                    "severity": severity,
-                    "description": vuln.get("Description", "")[:100] + "..." if len(vuln.get("Description", "")) > 100 else vuln.get("Description", "")
-                })
+                # Find the base FROM line
+                for i, line in enumerate(lines):
+                    if line.strip().startswith('FROM node:'):
+                        # Replace with multi-stage
+                        base_image = line.strip().replace('FROM ', '')
+                        new_lines.append(f'# Build stage')
+                        new_lines.append(f'FROM {base_image} AS builder')
+                        new_lines.append('WORKDIR /app')
+                        new_lines.append('COPY package*.json ./')
+                        new_lines.append('RUN npm ci --only=production')
+                        new_lines.append('COPY . .')
+                        new_lines.append('RUN npm run build')
+                        new_lines.append('')
+                        new_lines.append('# Production stage')
+                        new_lines.append(f'FROM {base_image}')
+                        new_lines.append('WORKDIR /app')
+                        new_lines.append('')
+                        new_lines.append('# Copy built application')
+                        new_lines.append('COPY --from=builder /app/.next ./.next')
+                        new_lines.append('COPY --from=builder /app/public ./public')
+                        new_lines.append('COPY --from=builder /app/package.json ./')
+                        new_lines.append('')
+                        new_lines.append('# Install only production dependencies')
+                        new_lines.append('RUN npm ci --only=production')
+                        new_lines.append('')
+                        new_lines.append('# Non-root user')
+                        new_lines.append('RUN addgroup -g 1001 -S nodejs && adduser -S nextjs -u 1001')
+                        new_lines.append('USER nextjs')
+                        new_lines.append('')
+                        new_lines.append('EXPOSE 3000')
+                        new_lines.append('CMD ["npm", "start"]')
+                        fixes_applied.append("Converted to multi-stage build for better security")
+                    else:
+                        # Skip original lines that are replaced
+                        if not any(keyword in line for keyword in ['WORKDIR', 'COPY', 'RUN npm', 'EXPOSE', 'CMD', 'ENTRYPOINT']):
+                            new_lines.append(line)
+                
+                content = '\n'.join(new_lines)
     
     return {
-        "total": total,
-        "severity_breakdown": severity_counts,
-        "top_critical": top_critical
+        "has_nextjs": has_nextjs or has_node_base,
+        "issues_found": issues,
+        "recommendations": recommendations,
+        "fixes_applied": fixes_applied,
+        "updated_content": content if fixes_applied else None
     }
 
-
-def _update_dockerfile_with_fixes(dockerfile_path: str, analysis: Dict) -> Dict:
-    """Update Dockerfile with security fixes based on patch analysis"""
-    try:
-        # Check if file exists and is readable
-        if not Path(dockerfile_path).exists():
-            return {"status": "failed", "error": "Dockerfile not found"}
+def update_dockerfile_with_security_fixes(dockerfile_path: str, nextjs_analysis: Dict[str, Any]) -> Dict[str, Any]:
+    """Update Dockerfile with security fixes, with special handling for Next.js."""
+    backup_path = f"{dockerfile_path}.backup"
+    
+    # Create backup
+    shutil.copy2(dockerfile_path, backup_path)
+    
+    # Apply Next.js specific fixes if available
+    if nextjs_analysis.get("updated_content"):
+        with open(dockerfile_path, 'w') as f:
+            f.write(nextjs_analysis["updated_content"])
         
-        # Read original Dockerfile
-        dockerfile_content = Path(dockerfile_path).read_text()
-        if not dockerfile_content.strip():
-            return {"status": "failed", "error": "Dockerfile is empty"}
-            
-        original_lines = dockerfile_content.splitlines()
-        
-        # Check if backup already exists
-        backup_path = f"{dockerfile_path}.backup"
-        if Path(backup_path).exists():
-            backup_path = f"{dockerfile_path}.backup.{abs(hash(dockerfile_content))}"
-        
-        # Create backup
-        Path(backup_path).write_text(dockerfile_content)
-        
-        changes_made = []
-        updated_lines = []
-        
-        # Simple approach: add security update layer after FROM
-        from_found = False
-        security_added = False
-        
-        for line in original_lines:
-            updated_lines.append(line)
-            
-            # Add security updates after the first FROM statement
-            if line.strip().startswith('FROM ') and not from_found and not security_added:
-                from_found = True
-                base_image = line.strip().lower()
-                
-                # Skip if it's a multi-stage build intermediate image (FROM ... AS ...)
-                if ' as ' in base_image:
-                    continue
-                
-                # Detect base image and add appropriate security commands
-                if any(distro in base_image for distro in ['ubuntu', 'debian']):
-                    updated_lines.append("")
-                    updated_lines.append("# Security updates applied by Container AI MCP")
-                    updated_lines.append("RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*")
-                    changes_made.append("Added apt security updates for Ubuntu/Debian base")
-                    security_added = True
-                    
-                elif 'alpine' in base_image:
-                    updated_lines.append("")
-                    updated_lines.append("# Security updates applied by Container AI MCP")
-                    updated_lines.append("RUN apk update && apk upgrade && rm -rf /var/cache/apk/*")
-                    changes_made.append("Added apk security updates for Alpine base")
-                    security_added = True
-                    
-                elif any(distro in base_image for distro in ['centos', 'rhel', 'fedora', 'rocky', 'almalinux']):
-                    updated_lines.append("")
-                    updated_lines.append("# Security updates applied by Container AI MCP")
-                    updated_lines.append("RUN yum update -y && yum clean all")
-                    changes_made.append("Added yum security updates for RHEL/CentOS/Fedora base")
-                    security_added = True
-                    
-                elif 'amazonlinux' in base_image:
-                    updated_lines.append("")
-                    updated_lines.append("# Security updates applied by Container AI MCP")
-                    updated_lines.append("RUN yum update -y && yum clean all")
-                    changes_made.append("Added yum security updates for Amazon Linux base")
-                    security_added = True
-                    
-                elif any(distro in base_image for distro in ['opensuse', 'suse']):
-                    updated_lines.append("")
-                    updated_lines.append("# Security updates applied by Container AI MCP")
-                    updated_lines.append("RUN zypper refresh && zypper update -y && zypper clean -a")
-                    changes_made.append("Added zypper security updates for SUSE base")
-                    security_added = True
-        
-        if changes_made:
-            # Write updated Dockerfile
-            updated_content = '\n'.join(updated_lines)
-            Path(dockerfile_path).write_text(updated_content)
-            
-            vulnerability_count = analysis.get("total", 0)
-            severity_info = analysis.get("severity_breakdown", {})
-            
-            return {
-                "status": "updated",
-                "changes": changes_made,
-                "backup_created": backup_path,
-                "vulnerabilities_addressed": vulnerability_count,
-                "severity_breakdown": severity_info
-            }
-        else:
-            # Remove backup if no changes made
-            Path(backup_path).unlink()
-            return {
-                "status": "no_changes",
-                "reason": "Could not determine base image package manager or unsupported base image",
-                "detected_base": next((line for line in original_lines if line.strip().startswith('FROM ')), "unknown")
-            }
-            
-    except Exception as e:
         return {
-            "status": "failed",
-            "error": str(e)[:200]
+            "status": "updated",
+            "backup_created": backup_path,
+            "fixes_applied": nextjs_analysis["fixes_applied"],
+            "nextjs_specific": True
         }
+    
+    # Original security update logic for general Dockerfiles
+    with open(dockerfile_path, 'r') as f:
+        content = f.read()
+    
+    original_content = content
+    changes = []
+    
+    # Add security updates based on base image
+    base_images = {
+        r'FROM ubuntu:': 'RUN apt-get update && apt-get upgrade -y && apt-get clean',
+        r'FROM debian:': 'RUN apt-get update && apt-get upgrade -y && apt-get clean',
+        r'FROM alpine:': 'RUN apk update && apk upgrade',
+        r'FROM centos:': 'RUN yum update -y && yum clean all',
+        r'FROM fedora:': 'RUN dnf update -y && dnf clean all',
+        r'FROM rockylinux:': 'RUN yum update -y && yum clean all',
+        r'FROM amzn:': 'RUN yum update -y && yum clean all',
+        r'FROM opensuse/leap:': 'RUN zypper refresh && zypper update -y && zypper clean',
+        r'FROM suse/': 'RUN zypper refresh && zypper update -y && zypper clean'
+    }
+    
+    for pattern, update_cmd in base_images.items():
+        if re.search(pattern, content, re.IGNORECASE):
+            # Insert update command after FROM line
+            lines = content.split('\n')
+            new_lines = []
+            for line in lines:
+                new_lines.append(line)
+                if re.search(pattern, line, re.IGNORECASE):
+                    new_lines.append(update_cmd)
+                    changes.append(f"Added security updates for {pattern.replace(':', '')} base image")
+            content = '\n'.join(new_lines)
+            break
+    
+    if content != original_content:
+        with open(dockerfile_path, 'w') as f:
+            f.write(content)
+        
+        return {
+            "status": "updated",
+            "backup_created": backup_path,
+            "changes": changes
+        }
+    
+    return {
+        "status": "no_changes",
+        "backup_created": backup_path,
+        "changes": []
+    }
 
+def cleanup_images(image_tag: str, patched_tag: Optional[str] = None):
+    """Clean up Docker images."""
+    try:
+        subprocess.run(["docker", "rmi", "-f", image_tag], capture_output=True)
+        if patched_tag:
+            subprocess.run(["docker", "rmi", "-f", patched_tag], capture_output=True)
+    except:
+        pass
+
+@app.post("/mcp")
+async def handle_mcp_request(request: ScanRequest):
+    """Handle MCP scan requests with enhanced Next.js security analysis."""
+    try:
+        repo_path = os.path.expanduser(request.repo_path)
+        if not os.path.exists(repo_path):
+            raise HTTPException(status_code=400, detail="Repository path does not exist")
+        
+        dockerfiles = find_dockerfiles(repo_path)
+        if not dockerfiles:
+            return {
+                "dockerfiles_found": 0,
+                "message": "No Dockerfiles found in repository"
+            }
+        
+        scan_results = []
+        
+        for dockerfile in dockerfiles:
+            # Generate unique image tags
+            file_hash = hashlib.md5(dockerfile.encode()).hexdigest()[:8]
+            image_tag = f"mcp-scan-{file_hash}"
+            patched_tag = f"{image_tag}:patched"
+            
+            # Analyze Dockerfile for Next.js specific issues
+            nextjs_analysis = analyze_dockerfile_for_nextjs(dockerfile)
+            
+            # Build image
+            if not build_image(dockerfile, image_tag):
+                scan_results.append({
+                    "dockerfile": dockerfile,
+                    "error": "Failed to build Docker image",
+                    "nextjs_analysis": nextjs_analysis
+                })
+                continue
+            
+            # Initial scan
+            initial_scan = scan_image(image_tag)
+            
+            # Calculate severity breakdown
+            severity_breakdown = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "UNKNOWN": 0}
+            if isinstance(initial_scan, dict) and "Results" in initial_scan:
+                for result in initial_scan["Results"]:
+                    if "Vulnerabilities" in result:
+                        for vuln in result["Vulnerabilities"]:
+                            severity = vuln.get("Severity", "UNKNOWN").upper()
+                            if severity in severity_breakdown:
+                                severity_breakdown[severity] += 1
+            
+            total_vulns = sum(severity_breakdown.values())
+            
+            result = {
+                "dockerfile": dockerfile,
+                "vulnerabilities": {
+                    "total": total_vulns,
+                    "severity_breakdown": severity_breakdown,
+                    "nextjs_analysis": nextjs_analysis
+                }
+            }
+            
+            # Apply patches if requested
+            if request.apply_patches:
+                patch_result = apply_patches(image_tag, patched_tag)
+                result["vulnerabilities"]["patching_results"] = patch_result
+                
+                # Calculate after patching stats
+                if "patched_scan" in patch_result and isinstance(patch_result["patched_scan"], dict):
+                    after_breakdown = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "UNKNOWN": 0}
+                    if "Results" in patch_result["patched_scan"]:
+                        for scan_result in patch_result["patched_scan"]["Results"]:
+                            if "Vulnerabilities" in scan_result:
+                                for vuln in scan_result["Vulnerabilities"]:
+                                    severity = vuln.get("Severity", "UNKNOWN").upper()
+                                    if severity in after_breakdown:
+                                        after_breakdown[severity] += 1
+                    
+                    after_total = sum(after_breakdown.values())
+                    result["vulnerabilities"]["after_patching"] = {
+                        "total": after_total,
+                        "severity_breakdown": after_breakdown
+                    }
+                    
+                    # Calculate fixed count
+                    fixed_count = total_vulns - after_total
+                    result["vulnerabilities"]["patching_results"]["fixed_count"] = max(0, fixed_count)
+                    result["vulnerabilities"]["patching_results"]["original_vulnerabilities"] = total_vulns
+                    result["vulnerabilities"]["patching_results"]["remaining_vulnerabilities"] = after_total
+            
+            # Update Dockerfile if requested
+            if request.update_dockerfile:
+                update_result = update_dockerfile_with_security_fixes(dockerfile, nextjs_analysis)
+                result["vulnerabilities"]["dockerfile_updates"] = update_result
+                
+                # If Dockerfile was updated, rebuild and rescan
+                if update_result.get("status") == "updated":
+                    # Rebuild with updated Dockerfile
+                    rebuild_tag = f"{image_tag}-updated"
+                    if build_image(dockerfile, rebuild_tag):
+                        updated_scan = scan_image(rebuild_tag)
+                        
+                        # Calculate updated severity breakdown
+                        updated_breakdown = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "UNKNOWN": 0}
+                        if isinstance(updated_scan, dict) and "Results" in updated_scan:
+                            for scan_result in updated_scan["Results"]:
+                                if "Vulnerabilities" in scan_result:
+                                    for vuln in scan_result["Vulnerabilities"]:
+                                        severity = vuln.get("Severity", "UNKNOWN").upper()
+                                        if severity in updated_breakdown:
+                                            updated_breakdown[severity] += 1
+                        
+                        update_result["vulnerabilities_after_update"] = {
+                            "total": sum(updated_breakdown.values()),
+                            "severity_breakdown": updated_breakdown
+                        }
+                        
+                        # Clean up rebuilt image
+                        cleanup_images(rebuild_tag)
+            
+            scan_results.append(result)
+            
+            # Cleanup images
+            cleanup_images(image_tag, patched_tag if request.apply_patches else None)
+        
+        return {
+            "dockerfiles_found": len(dockerfiles),
+            "scan_results": scan_results,
+            "nextjs_security_note": "Next.js Dockerfiles are now analyzed for specific security issues including Node.js version, root user, npm audit, and multi-stage builds."
+        }
+    
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/health")
+async def health_check():
+    """Health check endpoint."""
+    return {"status": "healthy", "service": "Container AI MCP Server"}
 
 if __name__ == "__main__":
-    # Run the server with Streamable HTTP transport
-    mcp.run(transport="streamable-http")
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
