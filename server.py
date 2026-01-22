@@ -118,7 +118,12 @@ def scan_dockerfiles_security(repo_path: str, severity_filter: List[str] = None,
 
 
 def _check_dependencies() -> bool:
-    """Check if Docker and Trivy are available"""
+    """
+    Check if Docker and Trivy are available on the system.
+    
+    Returns:
+        bool: True if both Docker and Trivy are available and executable, False otherwise
+    """
     try:
         subprocess.run(["docker", "--version"], capture_output=True, check=True)
         subprocess.run(["trivy", "--version"], capture_output=True, check=True)
@@ -128,7 +133,12 @@ def _check_dependencies() -> bool:
 
 
 def _check_copacetic() -> bool:
-    """Check if Copacetic is available"""
+    """
+    Check if Copacetic CLI tool is available on the system.
+    
+    Returns:
+        bool: True if Copa CLI is available and executable, False otherwise
+    """
     try:
         subprocess.run(["copa", "--version"], capture_output=True, check=True)
         return True
@@ -137,7 +147,18 @@ def _check_copacetic() -> bool:
 
 
 def _apply_patches(image_tag: str, trivy_data: Dict, analysis: Dict, severity_filter: List[str]) -> Dict:
-    """Apply Copa patches and update analysis"""
+    """
+    Apply Copacetic patches to a Docker image and re-scan for verification.
+    
+    Args:
+        image_tag: Original Docker image tag to patch
+        trivy_data: Trivy scan results in JSON format
+        analysis: Vulnerability analysis from initial scan
+        severity_filter: Optional severity filter for vulnerability analysis
+        
+    Returns:
+        Dict: Updated analysis dictionary with patching results and re-scan data
+    """
     patched_tag = f"{image_tag}-patched"
     expected_patched_image = f"{image_tag}:{patched_tag}"
     
@@ -187,7 +208,17 @@ def _apply_patches(image_tag: str, trivy_data: Dict, analysis: Dict, severity_fi
 
 
 def _analyze_vulnerabilities(trivy_data: Dict, severity_filter: List[str] = None) -> Dict[str, Any]:
-    """Analyze Trivy scan results"""
+    """
+    Analyze Trivy scan results to extract vulnerability statistics.
+    
+    Args:
+        trivy_data: Trivy scan results in JSON format
+        severity_filter: Optional list of severity levels to include (e.g., ["CRITICAL", "HIGH"])
+        
+    Returns:
+        Dict[str, Any]: Vulnerability analysis including total count, severity breakdown,
+                       and top critical vulnerabilities
+    """
     total = 0
     severity_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "UNKNOWN": 0}
     top_critical = []
@@ -219,7 +250,17 @@ def _analyze_vulnerabilities(trivy_data: Dict, severity_filter: List[str] = None
 
 
 def _update_dockerfile_with_fixes(dockerfile_path: str, analysis: Dict) -> Dict:
-    """Update Dockerfile with security fixes based on patch analysis"""
+    """
+    Update Dockerfile with security fixes based on vulnerability analysis.
+    
+    Args:
+        dockerfile_path: Path to the Dockerfile to update
+        analysis: Vulnerability analysis containing severity breakdown and counts
+        
+    Returns:
+        Dict: Update results including status, changes made, backup location, and
+              vulnerability information
+    """
     try:
         # Check if file exists and is readable
         if not Path(dockerfile_path).exists():
